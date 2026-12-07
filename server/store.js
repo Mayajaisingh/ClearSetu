@@ -96,6 +96,15 @@ export function baseOpenStatus(po) {
   return 'ACTIVE_CREDIT';
 }
 
+/** Discount proposal on a PO with amounts computed against the current outstanding balance. */
+export function discountView(po) {
+  const o = po.discountOffer;
+  if (!o) return null;
+  const base = outstanding(po);
+  const discountAmount = round2((base * o.percent) / 100);
+  return { ...o, base, discountAmount, net: round2(base - discountAmount), proposedByRole: o.byUserId === po.sellerId ? 'SELLER' : 'BUYER' };
+}
+
 export function decoratePO(po, { includePhotos = false } = {}) {
   const seller = getUser(po.sellerId);
   const buyer = getUser(po.buyerId);
@@ -111,6 +120,8 @@ export function decoratePO(po, { includePhotos = false } = {}) {
     buyerName: buyer?.businessName,
     buyerGstin: buyer?.gstin,
     outstanding: outstanding(po),
+    discountOffer: discountView(po),
+    agreedDiscountPercent: po.discountOffer?.status === 'ACCEPTED' ? po.discountOffer.percent : null,
     advanceDue: OPEN_STATUSES.includes(po.status) ? Math.max(0, round2(po.advanceAmount - po.advancePaid)) : 0,
     dueInDays,
     daysOverdue: dueInDays !== null && dueInDays < 0 ? -dueInDays : 0,
@@ -204,6 +215,7 @@ export function findOverlaps(userId) {
           amount: payAmt,
           dueInDays: x,
           dueDate: pay.dueDate,
+          discountOffer: discountView(pay),
         },
         receivable: {
           poId: rec.id,

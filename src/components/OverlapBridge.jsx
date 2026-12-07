@@ -1,13 +1,18 @@
 import { useState } from 'react';
-import { ArrowRightLeft, ArrowUpRight, ArrowDownLeft, Landmark, Link2, CheckCircle2, Info } from 'lucide-react';
+import { ArrowRightLeft, ArrowUpRight, ArrowDownLeft, Landmark, Link2, CheckCircle2, Info, Lock } from 'lucide-react';
 import { useApp } from '../lib/context.js';
 import { post } from '../lib/api.js';
 import { round2, formatINR, formatDate, annualised } from '../lib/format.js';
 import { Button, Money, EmptyState, StatusPill, Badge } from './ui.jsx';
+import DiscountAgreement, { isDiscountLocked } from './DiscountAgreement.jsx';
 
 function OverlapCard({ o }) {
   const { user, meta, run } = useApp();
-  const [pct, setPct] = useState(0.75);
+  const offer = o.payable.discountOffer;
+  const locked = isDiscountLocked(offer);
+  const agreed = offer?.status === 'ACCEPTED' ? offer.percent : null;
+  const [draftPct, setPct] = useState(0.75);
+  const pct = locked ? offer.percent : draftPct;
   const [lenderId, setLenderId] = useState('kaveri');
   const [busy, setBusy] = useState(false);
   const amount = o.payable.amount;
@@ -22,7 +27,7 @@ function OverlapCard({ o }) {
   async function finance() {
     setBusy(true);
     await run(
-      () => post('/overlaps/finance', { payablePoId: o.payable.poId, receivablePoId: o.receivable.poId, discountPercent: pct, lenderId }),
+      () => post('/overlaps/finance', { payablePoId: o.payable.poId, receivablePoId: o.receivable.poId, discountPercent: agreed, lenderId }),
       (r) => `${lender.name} paid ${o.payable.counterpartyName} ${formatINR(r.loan.disbursedAmount)} now · loan ${r.loan.loanNumber} due in ${Y} days`
     );
     setBusy(false);
@@ -92,10 +97,10 @@ function OverlapCard({ o }) {
 
         <div className="rounded-2xl border border-slate-200 bg-slate-50 p-4">
           <div className="flex items-center justify-between text-sm">
-            <span className="font-semibold text-navy">Discount Request</span>
+            <span className="font-semibold text-navy">Discount Request {locked && <span className="text-[11px] font-normal text-slate-400">({offer.status === 'ACCEPTED' ? 'agreed' : 'awaiting approval'})</span>}</span>
             <span className="rounded-md bg-navy px-2 py-0.5 font-bold tabular-nums text-white">{pct.toFixed(2)}%</span>
           </div>
-          <input type="range" min="0.5" max="1" step="0.05" value={pct} onChange={(e) => setPct(Number(e.target.value))} className="mt-2 w-full" aria-label="Overlap discount percent" />
+          <input type="range" min="0.5" max="1" step="0.05" value={Math.min(1, pct)} disabled={locked} onChange={(e) => setPct(Number(e.target.value))} className="mt-2 w-full disabled:opacity-50" aria-label="Overlap discount percent" />
           <div className="flex justify-between text-[10px] text-slate-400">
             <span>0.5%</span>
             <span>0.75% default</span>
@@ -131,7 +136,24 @@ function OverlapCard({ o }) {
             </div>
           </div>
           <div className="mt-2 text-[11px] text-slate-500">Lender yield ≈ {yieldPa}% p.a. · B gets paid {X} days early, you keep your cash buffer.</div>
-          <Button className="mt-4 w-full" size="lg" icon={Link2} loading={busy} onClick={finance}>
+          <div className="mt-4">
+            <DiscountAgreement
+              poId={o.payable.poId}
+              poNumber={o.payable.poNumber}
+              offer={offer}
+              otherName={o.payable.counterpartyName}
+              pct={pct}
+              net={payout}
+              isSeller={false}
+              context="OVERLAP_BRIDGE"
+            />
+          </div>
+          {agreed == null && (
+            <div className="mt-3 flex items-center gap-1.5 text-xs font-semibold text-slate-600">
+              <Lock className="h-3.5 w-3.5" /> {o.payable.counterpartyName} (B) must approve the discount before the NBFC can pay.
+            </div>
+          )}
+          <Button className="mt-3 w-full" size="lg" icon={Link2} disabled={agreed == null} loading={busy} onClick={finance}>
             Connect NBFC & Pay B
           </Button>
         </div>
@@ -149,7 +171,7 @@ export default function OverlapBridge() {
       <div>
         <h1 className="text-2xl font-extrabold text-navy">Cashflow Overlap Bridge</h1>
         <p className="max-w-3xl text-sm text-slate-500">
-          ClearSetu scans your payables and receivables: if <b>you (A)</b> must pay <b>B</b> in X days but <b>C</b> pays you in Y days (Y &gt; X), there's a Y − X day cash gap. Request a 0.5–1% discount and a partner NBFC pays B immediately.
+          ClearSetu scans your payables and receivables: if <b>you (A)</b> must pay <b>B</b> in X days but <b>C</b> pays you in Y days (Y &gt; X), there's a Y − X day cash gap. Request a 0.5–1% discount; once B approves it, a partner NBFC pays B immediately.
         </p>
       </div>
 

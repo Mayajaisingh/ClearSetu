@@ -84,26 +84,42 @@ try {
   assert.equal((await call('POST', '/pos', { buyerId: 'u_deepak', description: 'Too big', quantity: 1, unitPrice: 9000000, advancePercent: 0, creditPeriodDays: 30 }, 'bharath_fabrics')).status, 400);
   step('PO-105 created with photo; credit-limit guard rejects oversized PO');
 
-  // Overlap finance
+  // Overlap finance needs Bharath's approval of the discount first
   s = await ok('GET', '/state', null, 'aarav_textiles');
   const ov = s.overlaps.find((o) => o.payable.poNumber === 'PO-101');
-  assert.equal((await call('POST', '/overlaps/finance', { payablePoId: ov.payable.poId, receivablePoId: ov.receivable.poId, discountPercent: 1.5 }, 'aarav_textiles')).status, 400);
-  r = await ok('POST', '/overlaps/finance', { payablePoId: ov.payable.poId, receivablePoId: ov.receivable.poId, discountPercent: 0.75, lenderId: 'kaveri' }, 'aarav_textiles');
+  const finance = (pct) => call('POST', '/overlaps/finance', { payablePoId: ov.payable.poId, receivablePoId: ov.receivable.poId, discountPercent: pct, lenderId: 'kaveri' }, 'aarav_textiles');
+  assert.equal((await finance(0.75)).status, 409);
+  assert.equal((await call('POST', '/pos/po_101/discount-offer', { discountPercent: 1.5, context: 'OVERLAP_BRIDGE' }, 'aarav_textiles')).status, 400);
+  await ok('POST', '/pos/po_101/discount-offer', { discountPercent: 0.75, context: 'OVERLAP_BRIDGE' }, 'aarav_textiles');
+  assert.equal((await finance(0.75)).status, 409);
+  assert.equal((await call('POST', '/pos/po_101/discount-offer/respond', { decision: 'ACCEPT' }, 'aarav_textiles')).status, 403);
+  s = await ok('GET', '/state', null, 'bharath_fabrics');
+  assert.ok(s.notifications.some((n) => n.type === 'DISCOUNT_OFFER' && n.poId === 'po_101'));
+  r = await ok('POST', '/pos/po_101/discount-offer/respond', { decision: 'ACCEPT' }, 'bharath_fabrics');
+  assert.equal(r.po.agreedDiscountPercent, 0.75);
+  assert.equal((await finance(1)).status, 409);
+  r = (await finance(0.75)).data;
   assert.equal(r.loan.fee, 1200);
   assert.equal(r.loan.disbursedAmount, 158800);
   assert.equal(r.loan.dueInDays, 15);
   assert.equal(r.po.status, 'SETTLED_VIA_NBFC');
   const bridgeLoanId = r.loan.id;
-  step('Overlap bridge: 0.75% fee ₹1,200, NBFC pays Bharath ₹1,58,800, loan due in 15 days');
+  step('Overlap bridge: blocked until Bharath approves 0.75% → NBFC pays ₹1,58,800, loan due in 15 days');
 
-  // Discount offer + discounted Razorpay settlement (Charu pays PO-102) → auto-sweeps bridge loan
-  await ok('POST', '/pos/po_102/discount-offer', { discountPercent: 2 }, 'aarav_textiles');
+  // Discount request: buyer can't pay discounted without approval; decline → re-request → approve → pay
+  assert.equal((await call('POST', '/payments/create-order', { purpose: 'PO_DISCOUNT', refId: 'po_102', discountPercent: 2 }, 'charu_garments')).status, 409);
+  await ok('POST', '/pos/po_102/discount-offer', { discountPercent: 3 }, 'charu_garments');
+  r = await ok('POST', '/pos/po_102/discount-offer/respond', { decision: 'REJECT' }, 'aarav_textiles');
+  assert.equal(r.po.discountOffer.status, 'REJECTED');
+  assert.equal((await call('POST', '/pos/po_102/nbfc-micro-loan', { discountPercent: 3 }, 'charu_garments')).status, 409);
+  await ok('POST', '/pos/po_102/discount-offer', { discountPercent: 2 }, 'charu_garments');
+  await ok('POST', '/pos/po_102/discount-offer/respond', { decision: 'ACCEPT' }, 'aarav_textiles');
   r = await pay('charu_garments', { purpose: 'PO_DISCOUNT', refId: 'po_102', discountPercent: 2 });
   assert.equal(r.po.status, 'SETTLED');
   assert.equal(r.po.settlement.paidAmount, 196000);
   s = await ok('GET', '/state', null, 'aarav_textiles');
   assert.equal(s.loans.find((l) => l.id === bridgeLoanId).status, 'REPAID');
-  step('PO-102 settled at 2% discount via Razorpay → bridge loan auto-swept');
+  step('PO-102: 3% request declined, 2% approved → settled via Razorpay → bridge loan auto-swept');
 
   // Recovery micro-loan on defaulted PO-104 (but first consultant workflow on a fresh overdue PO)
   r = await ok('POST', '/consultants/request', { poId: 'po_104', channel: 'TEXT' }, 'aarav_textiles');
@@ -123,6 +139,9 @@ try {
   assert.equal(r.amount, 1499);
   step('Consultant: free steps → ₹1,499 quote → consent → Razorpay → PROCESS_STARTED');
 
+  assert.equal((await call('POST', '/pos/po_104/nbfc-micro-loan', { discountPercent: 6, lenderId: 'deccan' }, 'deepak_traders')).status, 409);
+  await ok('POST', '/pos/po_104/discount-offer', { discountPercent: 6 }, 'aarav_textiles');
+  await ok('POST', '/pos/po_104/discount-offer/respond', { decision: 'ACCEPT' }, 'deepak_traders');
   r = await ok('POST', '/pos/po_104/nbfc-micro-loan', { discountPercent: 6, lenderId: 'deccan' }, 'deepak_traders');
   assert.equal(r.loan.type, 'RECOVERY_MICRO_LOAN');
   assert.equal(r.loan.fee, 9000);
@@ -130,7 +149,7 @@ try {
   assert.equal(r.po.status, 'SETTLED_VIA_NBFC');
   r = await pay('deepak_traders', { purpose: 'LOAN_REPAY', refId: r.loan.id });
   assert.equal(r.loan.status, 'REPAID');
-  step('Deepak: Recovery Micro-Loan 6% on defaulted PO-104 → seller gets ₹1,41,000; loan repaid via Razorpay');
+  step('Deepak: accepts Aarav\'s 6% recovery offer → Recovery Micro-Loan → seller gets ₹1,41,000; loan repaid via Razorpay');
 
   // Collect payment, mark overdue, day-forward, partial payment
   r = await ok('POST', '/pos/po_103/collect', {}, 'charu_garments');

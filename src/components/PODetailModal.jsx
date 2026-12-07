@@ -278,7 +278,7 @@ export default function PODetailModal({ poId, onClose }) {
             </div>
           )}
 
-          {isOpen && po.outstanding > 0 && <DiscountCalculator key={`${po.id}-${po.discountOffer?.at || ''}`} po={po} />}
+          {isOpen && po.outstanding > 0 && <DiscountCalculator key={`${po.id}-${po.discountOffer?.at || ''}-${po.discountOffer?.status || ''}`} po={po} />}
 
           {isLate && isSeller && (
             <div className="rounded-2xl border border-violet-200 bg-violet-50 p-4">

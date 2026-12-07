@@ -116,6 +116,21 @@ function pickLender(lenderId, fallback = 'shakti') {
   return lender;
 }
 
+/**
+ * Discounts are a two-party agreement: the % must be proposed by one side and accepted by the other
+ * before any discounted settlement (Razorpay, NBFC micro-loan or overlap bridge) can use it.
+ */
+function requireAgreedDiscount(po, requestedPct) {
+  const o = po.discountOffer;
+  if (!o || o.status !== 'ACCEPTED') {
+    const seller = getUser(po.sellerId).businessName;
+    if (o?.status === 'PENDING') fail(409, `The ${o.percent}% discount on ${po.poNumber} is still waiting for ${getUser(o.byUserId === po.sellerId ? po.buyerId : po.sellerId).businessName} to approve it`);
+    fail(409, `No discount has been agreed on ${po.poNumber}. Request one and wait for ${seller} to approve it first.`);
+  }
+  if (requestedPct != null && round2(Number(requestedPct)) !== o.percent) fail(409, `The agreed discount on ${po.poNumber} is ${o.percent}%, not ${requestedPct}%`);
+  return o.percent;
+}
+
 /** Side-effects when a PO stops being open (settled by any route). */
 function onPOClosed(po, reasonText) {
   const s = db();
@@ -405,7 +420,7 @@ api.post(
     notify(po.buyerId, {
       type: 'PAYMENT_REQUEST',
       title: `Payment request: ${po.poNumber}`,
-      message: `${req.user.businessName} requests ${fmt(amt)}. Pay instantly via Razorpay${po.discountOffer ? ` or accept the ${po.discountOffer.percent}% discount offer` : ''}.`,
+      message: `${req.user.businessName} requests ${fmt(amt)}. Pay instantly via Razorpay${po.discountOffer?.status === 'ACCEPTED' ? ` or settle at the agreed ${po.discountOffer.percent}% discount` : ''}.`,
       poId: po.id,
       action: { type: 'PAY_PO', poId: po.id, amount: amt },
     });
@@ -419,22 +434,75 @@ api.post(
   route((req, res) => {
     const po = requirePO(req.params.id, req.user);
     if (!OPEN_STATUSES.includes(po.status)) fail(409, `${po.poNumber} is not open for discounting`);
-    const pct = requireDiscount(req.body?.discountPercent);
+    const isSeller = po.sellerId === req.user.id;
+    const context = req.body?.context === 'OVERLAP_BRIDGE' ? 'OVERLAP_BRIDGE' : 'SETTLEMENT';
+    if (context === 'OVERLAP_BRIDGE' && isSeller) fail(403, 'Only the buyer can request an overlap bridge discount');
+    const pct = context === 'OVERLAP_BRIDGE' ? requireDiscount(req.body?.discountPercent, 0.5, 1.0) : requireDiscount(req.body?.discountPercent);
     const base = outstanding(po);
     const discountAmount = round2((base * pct) / 100);
-    po.discountOffer = { percent: pct, base, discountAmount, net: round2(base - discountAmount), byUserId: req.user.id, at: nowIso() };
-    const other = po.sellerId === req.user.id ? po.buyerId : po.sellerId;
-    const isSeller = po.sellerId === req.user.id;
+    const net = round2(base - discountAmount);
+    po.discountOffer = { percent: pct, context, byUserId: req.user.id, status: 'PENDING', at: nowIso(), respondedAt: null };
+    const other = isSeller ? po.buyerId : po.sellerId;
+    const verb = isSeller ? 'offered' : 'requested';
     notify(other, {
       type: 'DISCOUNT_OFFER',
-      title: `${pct}% discount ${isSeller ? 'offered' : 'requested'} on ${po.poNumber}`,
+      title: `${pct}% discount ${verb} on ${po.poNumber} — approval needed`,
       message: isSeller
-        ? `${req.user.businessName} will accept ${fmt(po.discountOffer.net)} instead of ${fmt(base)} if you pay now (save ${fmt(discountAmount)}). No cash? Use a 30-day NBFC micro-loan.`
-        : `${req.user.businessName} proposes to settle ${fmt(base)} today for ${fmt(po.discountOffer.net)} (${pct}% discount).`,
+        ? `${req.user.businessName} offers to accept ${fmt(net)} instead of ${fmt(base)} if you settle now (save ${fmt(discountAmount)}). Approve to unlock Pay Now or a 30-day NBFC micro-loan.`
+        : context === 'OVERLAP_BRIDGE'
+          ? `${req.user.businessName} asks you to accept ${fmt(net)} today via a partner NBFC instead of ${fmt(base)} in ${daysUntil(po.dueDate)} days (${pct}% fee ${fmt(discountAmount)}). Approve or decline.`
+          : `${req.user.businessName} asks to settle ${fmt(base)} for ${fmt(net)} (${pct}% discount, ${fmt(discountAmount)}). Approve or decline.`,
       poId: po.id,
       action: { type: 'OPEN_PO', poId: po.id },
     });
-    addTimeline(po, `${req.user.businessName} ${isSeller ? 'offered' : 'requested'} a ${pct}% early-settlement discount`);
+    addTimeline(po, `${req.user.businessName} ${verb} a ${pct}% ${context === 'OVERLAP_BRIDGE' ? 'overlap-bridge' : 'early-settlement'} discount — awaiting approval`);
+    res.json({ po: decoratePO(po) });
+  })
+);
+
+api.post(
+  '/pos/:id/discount-offer/respond',
+  route((req, res) => {
+    const po = requirePO(req.params.id, req.user);
+    const o = po.discountOffer;
+    if (!o || o.status !== 'PENDING') fail(409, `There is no pending discount proposal on ${po.poNumber}`);
+    if (o.byUserId === req.user.id) fail(403, 'You cannot approve your own discount proposal');
+    if (!OPEN_STATUSES.includes(po.status)) fail(409, `${po.poNumber} is no longer open`);
+    const decision = String(req.body?.decision || '').toUpperCase();
+    if (!['ACCEPT', 'REJECT'].includes(decision)) fail(400, 'Decision must be ACCEPT or REJECT');
+    o.status = decision === 'ACCEPT' ? 'ACCEPTED' : 'REJECTED';
+    o.respondedAt = nowIso();
+    o.respondedByUserId = req.user.id;
+    const accepted = o.status === 'ACCEPTED';
+    const net = round2(outstanding(po) * (1 - o.percent / 100));
+    const proposerIsBuyer = o.byUserId === po.buyerId;
+    notify(o.byUserId, {
+      type: 'DISCOUNT_OFFER',
+      title: `${req.user.businessName} ${accepted ? 'approved' : 'declined'} the ${o.percent}% discount on ${po.poNumber}`,
+      message: accepted
+        ? proposerIsBuyer
+          ? o.context === 'OVERLAP_BRIDGE'
+            ? `Connect a partner NBFC to pay ${req.user.businessName} ${fmt(net)} now.`
+            : `You can now pay ${fmt(net)} right away or take a 30-day NBFC micro-loan.`
+          : `${req.user.businessName} can now settle for ${fmt(net)}.`
+        : 'You can propose a different discount or settle the full amount.',
+      poId: po.id,
+      action: accepted && proposerIsBuyer && o.context === 'OVERLAP_BRIDGE' ? { type: 'OPEN_OVERLAPS' } : { type: 'OPEN_PO', poId: po.id },
+    });
+    addTimeline(po, `${req.user.businessName} ${accepted ? 'approved' : 'declined'} the ${o.percent}% discount`);
+    res.json({ po: decoratePO(po) });
+  })
+);
+
+api.post(
+  '/pos/:id/discount-offer/withdraw',
+  route((req, res) => {
+    const po = requirePO(req.params.id, req.user);
+    const o = po.discountOffer;
+    if (!o || o.status !== 'PENDING') fail(409, `There is no pending discount proposal on ${po.poNumber}`);
+    if (o.byUserId !== req.user.id) fail(403, 'Only the party who proposed the discount can withdraw it');
+    po.discountOffer = null;
+    addTimeline(po, `${req.user.businessName} withdrew the ${o.percent}% discount proposal`);
     res.json({ po: decoratePO(po) });
   })
 );
@@ -445,7 +513,7 @@ api.post(
     const po = requirePO(req.params.id, req.user);
     if (po.buyerId !== req.user.id) fail(403, 'Only the buyer can take a micro-loan to settle this invoice');
     if (!OPEN_STATUSES.includes(po.status)) fail(409, `${po.poNumber} is not open for settlement`);
-    const pct = requireDiscount(req.body?.discountPercent);
+    const pct = requireAgreedDiscount(po, req.body?.discountPercent);
     const lender = pickLender(req.body?.lenderId, LATE_STATUSES.includes(po.status) ? 'deccan' : 'shakti');
     const principal = outstanding(po);
     if (principal <= 0) fail(409, 'Nothing left to settle');
@@ -525,10 +593,10 @@ api.post(
     const { payablePoId, receivablePoId } = req.body || {};
     const pair = findOverlaps(req.user.id).find((o) => o.payable.poId === payablePoId && o.receivable.poId === receivablePoId);
     if (!pair) fail(409, 'This cashflow overlap is no longer available');
-    const pct = requireDiscount(req.body?.discountPercent ?? 0.75, 0.5, 1.0);
-    const lender = pickLender(req.body?.lenderId, 'kaveri');
     const payable = getPO(payablePoId);
     const receivable = getPO(receivablePoId);
+    const pct = requireAgreedDiscount(payable, req.body?.discountPercent);
+    const lender = pickLender(req.body?.lenderId, 'kaveri');
     const loan = createLoan({
       type: 'OVERLAP_BRIDGE',
       borrowerId: req.user.id,
@@ -847,7 +915,7 @@ function resolvePayment(user, body) {
       const po = requirePO(refId, user);
       if (po.buyerId !== user.id) fail(403, 'Only the buyer can pay this invoice');
       if (!OPEN_STATUSES.includes(po.status)) fail(409, 'This PO is not open for payment');
-      const pct = requireDiscount(body.discountPercent);
+      const pct = requireAgreedDiscount(po, body.discountPercent);
       const base = outstanding(po);
       const discountAmount = round2((base * pct) / 100);
       return { amount: round2(base - discountAmount), discountPercent: pct, discountAmount, description: `Discounted settlement (${pct}%) for ${po.poNumber}`, payeeName: getUser(po.sellerId).businessName };
